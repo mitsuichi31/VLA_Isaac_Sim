@@ -1,0 +1,45 @@
+services:
+  isaac-sim:
+    build:
+      context: .
+      dockerfile: docker/isaac_sim/Dockerfile
+    image: vla-isaac-sim:5.1
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - DISPLAY=${DISPLAY}
+      - ACCEPT_EULA=Y
+      - PRIVACY_CONSENT=Y
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ./scripts:/workspace/scripts
+      - ./config:/workspace/config
+      - ./assets:/workspace/assets
+      - isaac-cache:/root/.cache
+    network_mode: host
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+  smolvla:
+    build:
+      context: .
+      dockerfile: docker/smolvla/Dockerfile
+    image: vla-smolvla:latest
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - HF_HOME=/workspace/.cache/huggingface
+    volumes:
+      - ./scripts:/workspace/scripts
+      - smolvla-cache:/workspace/.cache
+    network_mode: host
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+volumes:
+  isaac-cache:
+  smolvla-cache:
