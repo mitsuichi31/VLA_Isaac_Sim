@@ -1,24 +1,26 @@
 """
 Phase 1: Isaac Sim上に卓上環境とFranka Pandaアームを配置するスクリプト
+kit/kit --exec で実行する（SimulationApp不要）
 """
-from isaacsim import SimulationApp
-
-simulation_app = SimulationApp({"headless": False, "renderer": "RaytracedLighting"})
-
+import asyncio
 import numpy as np
+import omni
+import omni.timeline
+
 from isaacsim.core.api import World
 from isaacsim.core.api.objects import DynamicCuboid, FixedCuboid
 from isaacsim.robot.manipulators.examples.franka import Franka
-from isaacsim.core.utils.stage import add_reference_to_stage
-from isaacsim.core.utils.nucleus import get_assets_root_path
-import carb
 
-def setup_scene():
+
+async def main():
+    # Kitの初期化が完了するまで1フレーム待機
+    await omni.kit.app.get_app().next_update_async()
+
     world = World(stage_units_in_meters=1.0)
     world.scene.add_default_ground_plane()
 
-    # 机（作業台）を配置: 幅0.8m × 奥行0.6m × 高さ0.72m
-    table = world.scene.add(
+    # 机（作業台）: 幅0.8m × 奥行0.6m × 高さ0.72m
+    world.scene.add(
         FixedCuboid(
             prim_path="/World/Table",
             name="table",
@@ -28,14 +30,7 @@ def setup_scene():
         )
     )
 
-    # Franka Pandaアームを机の端に配置
-    assets_root_path = get_assets_root_path()
-    if assets_root_path is None:
-        carb.log_error("Isaac Sim Assetsのパスが取得できません")
-        simulation_app.close()
-        return
-
-    franka_asset_path = assets_root_path + "/Isaac/Robots/Franka/franka.usd"
+    # Franka Pandaアームを机面の高さに設置
     franka = world.scene.add(
         Franka(
             prim_path="/World/Franka",
@@ -44,13 +39,12 @@ def setup_scene():
         )
     )
 
-    # 片付け対象のオブジェクトを配置
+    # 片付け対象オブジェクト（ブロック3種）
     objects = [
-        ("blue_block",  np.array([0.4, 0.1, 0.77]),  np.array([0.0, 0.0, 1.0])),
-        ("red_block",   np.array([0.5, -0.1, 0.77]), np.array([1.0, 0.0, 0.0])),
+        ("blue_block",  np.array([0.40,  0.10, 0.77]), np.array([0.0, 0.0, 1.0])),
+        ("red_block",   np.array([0.50, -0.10, 0.77]), np.array([1.0, 0.0, 0.0])),
         ("green_block", np.array([0.35, -0.05, 0.77]), np.array([0.0, 1.0, 0.0])),
     ]
-
     for name, pos, color in objects:
         world.scene.add(
             DynamicCuboid(
@@ -58,41 +52,30 @@ def setup_scene():
                 name=name,
                 position=pos,
                 scale=np.array([0.05, 0.05, 0.05]),
+                size=1.0,
                 color=color,
                 mass=0.1,
             )
         )
 
-    # 仕分け箱（FixedCuboid で枠を表現）
+    # 仕分け先トレイ
     world.scene.add(
         FixedCuboid(
-            prim_path="/World/SortingBox",
-            name="sorting_box",
-            position=np.array([0.65, 0.2, 0.73]),
+            prim_path="/World/SortingTray",
+            name="sorting_tray",
+            position=np.array([0.65, 0.20, 0.73]),
             scale=np.array([0.15, 0.15, 0.02]),
-            color=np.array([0.8, 0.8, 0.2]),
+            color=np.array([0.9, 0.8, 0.1]),
         )
     )
 
     world.reset()
-    print("シーンのセットアップ完了")
-    print(f"Frankaアーム関節数: {franka.num_dof}")
+    omni.timeline.get_timeline_interface().play()
 
-    return world, franka
+    print("=== シーンセットアップ完了 ===")
+    print(f"Frankaアーム DOF数: {franka.num_dof}")
+    print(f"初期関節角度: {franka.get_joint_positions()}")
+    print("GUIウィンドウでシミュレーションを確認してください")
 
-def main():
-    world, franka = setup_scene()
 
-    step = 0
-    while simulation_app.is_running():
-        world.step(render=True)
-        if world.is_stopped():
-            break
-        step += 1
-        if step % 100 == 0:
-            print(f"Step {step}: running...")
-
-    simulation_app.close()
-
-if __name__ == "__main__":
-    main()
+asyncio.ensure_future(main())

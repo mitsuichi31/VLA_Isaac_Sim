@@ -1,28 +1,30 @@
 """
 Phase 1: Franka Pandaアームの基本操作スクリプト
-- 各関節（DOF）の角度指定
-- エンドエフェクター（グリッパー）の開閉
-- ホームポジション → ピックポジション → 元の位置 の一連の動作テスト
+kit/kit --exec で実行する（SimulationApp不要）
+- シーン構築（机・ブロック3個・仕分けトレイ）
+- ホーム → グリッパー開 → ピック姿勢 → 把持 → ホーム の動作シーケンス
 """
-from isaacsim import SimulationApp
-
-simulation_app = SimulationApp({"headless": False})
-
+import asyncio
 import numpy as np
+import omni
+import omni.timeline
+
 from isaacsim.core.api import World
-from isaacsim.core.api.objects import FixedCuboid, DynamicCuboid
+from isaacsim.core.api.objects import DynamicCuboid, FixedCuboid
+from isaacsim.core.utils.types import ArticulationAction
 from isaacsim.robot.manipulators.examples.franka import Franka
-from isaacsim.core.utils.nucleus import get_assets_root_path
-import carb
 
-# Franka Pandaのホームポジション関節角度（ラジアン）
 FRANKA_HOME_JOINTS = np.array([0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785, 0.04, 0.04])
-
-# ピック動作用の関節角度（机上の青ブロック付近）
 FRANKA_PICK_JOINTS = np.array([0.0, 0.2, 0.0, -1.8, 0.0, 2.0, 0.785, 0.0, 0.0])
+GRIPPER_OPEN  = [0.04, 0.04]
+GRIPPER_CLOSE = [0.00, 0.00]
 
 
-def create_scene(world):
+async def main():
+    app = omni.kit.app.get_app()
+    await app.next_update_async()
+
+    world = World(stage_units_in_meters=1.0)
     world.scene.add_default_ground_plane()
 
     # 机
@@ -36,7 +38,7 @@ def create_scene(world):
         )
     )
 
-    # Frankaアーム
+    # Franka Panda
     franka = world.scene.add(
         Franka(
             prim_path="/World/Franka",
@@ -45,81 +47,68 @@ def create_scene(world):
         )
     )
 
-    # テスト用ブロック
+    # ブロック3個（青・赤・緑）
+    blocks = [
+        ("blue_block",  np.array([0.40,  0.10, 0.77]), np.array([0.0, 0.0, 1.0])),
+        ("red_block",   np.array([0.50, -0.10, 0.77]), np.array([1.0, 0.0, 0.0])),
+        ("green_block", np.array([0.35, -0.05, 0.77]), np.array([0.0, 1.0, 0.0])),
+    ]
+    for name, pos, color in blocks:
+        world.scene.add(
+            DynamicCuboid(
+                prim_path=f"/World/{name}",
+                name=name,
+                position=pos,
+                scale=np.array([0.05, 0.05, 0.05]),
+                size=1.0,
+                color=color,
+                mass=0.1,
+            )
+        )
+
+    # 仕分け先トレイ
     world.scene.add(
-        DynamicCuboid(
-            prim_path="/World/TargetBlock",
-            name="target_block",
-            position=np.array([0.45, 0.0, 0.77]),
-            scale=np.array([0.05, 0.05, 0.05]),
-            color=np.array([0.0, 0.0, 1.0]),
-            mass=0.1,
+        FixedCuboid(
+            prim_path="/World/SortingTray",
+            name="sorting_tray",
+            position=np.array([0.65, 0.20, 0.73]),
+            scale=np.array([0.15, 0.15, 0.02]),
+            color=np.array([0.9, 0.8, 0.1]),
         )
     )
 
-    return franka
-
-
-def run_motion_sequence(world, franka):
-    """ホーム → グリッパー開 → ピック姿勢 → グリッパー閉 → ホーム の順に動作"""
-    sequences = [
-        ("ホームポジションへ移動",     FRANKA_HOME_JOINTS, 150),
-        ("グリッパーを開く",            None,               60,  "open"),
-        ("ピック姿勢へ移動",            FRANKA_PICK_JOINTS, 150),
-        ("グリッパーを閉じる（把持）",  None,               80,  "close"),
-        ("ホームポジションへ戻る",      FRANKA_HOME_JOINTS, 150),
-    ]
-
-    for entry in sequences:
-        label = entry[0]
-        joints = entry[1]
-        duration = entry[2]
-        gripper_cmd = entry[3] if len(entry) > 3 else None
-
-        print(f"[動作] {label}")
-
-        if gripper_cmd == "open":
-            franka.gripper.open()
-        elif gripper_cmd == "close":
-            franka.gripper.close()
-
-        if joints is not None:
-            franka.set_joint_positions(joints)
-
-        for _ in range(duration):
-            world.step(render=True)
-
-
-def main():
-    world = World(stage_units_in_meters=1.0)
-    franka = create_scene(world)
     world.reset()
-
-    assets_root = get_assets_root_path()
-    if assets_root is None:
-        carb.log_error("Isaac Sim Assetsのパスが取得できません")
-        simulation_app.close()
-        return
+    omni.timeline.get_timeline_interface().play()
 
     print("=== Franka Panda 基本制御テスト ===")
-    print(f"関節数 (DOF): {franka.num_dof}")
-    print(f"現在の関節角度: {franka.get_joint_positions()}")
+    print(f"DOF数: {franka.num_dof}")
 
-    # ウォームアップ
+    # ウォームアップ（50フレーム）
     for _ in range(50):
-        world.step(render=True)
+        await app.next_update_async()
 
-    run_motion_sequence(world, franka)
+    # 動作シーケンス
+    sequences = [
+        ("ホームポジションへ移動",    FRANKA_HOME_JOINTS, 150, None),
+        ("グリッパーを開く",           None,               80,  "open"),
+        ("ピック姿勢へ移動",           FRANKA_PICK_JOINTS, 150, None),
+        ("グリッパーを閉じる（把持）", None,               100, "close"),
+        ("ホームポジションへ戻る",     FRANKA_HOME_JOINTS, 150, None),
+    ]
+
+    for label, joints, steps, gripper_cmd in sequences:
+        print(f"[動作] {label}")
+        if joints is not None:
+            franka.set_joint_positions(joints)
+        if gripper_cmd == "open":
+            franka.gripper.apply_action(ArticulationAction(joint_positions=GRIPPER_OPEN))
+        elif gripper_cmd == "close":
+            franka.gripper.apply_action(ArticulationAction(joint_positions=GRIPPER_CLOSE))
+        for _ in range(steps):
+            await app.next_update_async()
 
     print("=== テスト完了 ===")
     print(f"最終関節角度: {franka.get_joint_positions()}")
 
-    # 結果確認のため少し待機
-    for _ in range(200):
-        world.step(render=True)
 
-    simulation_app.close()
-
-
-if __name__ == "__main__":
-    main()
+asyncio.ensure_future(main())
