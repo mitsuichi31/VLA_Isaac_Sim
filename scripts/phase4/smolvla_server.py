@@ -31,11 +31,32 @@ ACTION_DIR = os.path.join(BASE_DIR, "action")
 FLAG_OBS   = os.path.join(BASE_DIR, "flags/obs_ready")
 FLAG_ACT   = os.path.join(BASE_DIR, "flags/action_ready")
 
-MODEL_ID       = "lerobot/smolvla_base"
-TASK           = "机の上の青いブロックを黄色いトレイに移動してください"
+# ファインチューニング済みモデルを使う場合は FINETUNED_MODEL_DIR を設定する
+# 例: FINETUNED_MODEL_DIR = "/workspace/assets/smolvla_finetune/final"
+FINETUNED_MODEL_DIR = "/workspace/assets/smolvla_finetune/final"
+MODEL_ID = FINETUNED_MODEL_DIR if __import__("os").path.isdir(FINETUNED_MODEL_DIR) else "lerobot/smolvla_base"
+
+# 訓練データのタスク文字列 (svla_so101_pickplace) に合わせる
+TASK           = "pink lego brick into the transparent box"
 POLL_INTERVAL  = 0.05   # フラグポーリング間隔 [s]
-MAX_STEPS      = 100    # isaac_vla_loop.py の LOOP_STEPS と合わせる
-CAMERA_STEMS   = ["cam_top", "cam_front", "cam_wrist"]
+MAX_STEPS      = 200    # isaac_vla_loop.py の LOOP_STEPS と合わせる
+
+# 訓練データのカメラ: up (俯瞰), side (側面)
+# Isaac Sim では cam_top=up, cam_front=side に対応させる
+CAMERA_STEMS   = ["cam_top", "cam_front"]
+
+# 正規化統計 (lerobot/svla_so101_pickplace meta/stats.json より)
+# STATE は MEAN_STD 正規化されてからモデルに入力される
+_DATASET_STATS = {
+    "observation.state": {
+        "mean": torch.tensor([  7.98703, -55.18079,  66.77627,  69.25251, -53.43888,   8.11227]),
+        "std":  torch.tensor([ 44.49176,  36.82700,  27.70836,  13.01316,  17.70296,   8.40475]),
+    },
+    "action": {
+        "mean": torch.tensor([  8.02107, -55.96236,  65.25567,  69.18185, -53.41992,   6.84894]),
+        "std":  torch.tensor([ 44.56301,  36.48509,  29.01199,  13.23810,  17.76442,   8.99904]),
+    },
+}
 
 
 def load_npy_as_tensor(path: str) -> torch.Tensor:
@@ -57,18 +78,17 @@ def main():
 
     image_keys = list(model.config.image_features.keys())
     model.config.device = str(device)
-    preprocess, _ = make_smolvla_pre_post_processors(model.config, dataset_stats=None)
+    preprocess, _ = make_smolvla_pre_post_processors(model.config, dataset_stats=_DATASET_STATS)
 
     print(f"[SmolVLA] 画像キー: {image_keys}")
     print(f"[SmolVLA] タスク: {TASK}")
     print()
     print("[SmolVLA] SO-101 FK パイプライン:")
     print("  推論出力 (正規化済み 6 値)")
-    print("  → 逆正規化 (推定統計値使用) → 物理関節角 (deg)")
-    print("  → ikpy 順運動学 → EEF 位置 (m, SO-101 ベース相対)")
+    print("  → 逆正規化 (svla_so101_pickplace 実統計値) → 物理関節角 (deg)")
+    print("  → ikpy 順運動学 (公式 URDF) → EEF 位置 (m, SO-101 フレーム)")
+    print("  → ワークスペースマッピング → Franka ローカル座標")
     print("  → Isaac Sim が Lula IK で Franka 関節値へ変換")
-    print()
-    print("[SmolVLA] ※ dataset_stats は推定値。精度向上には実データの統計が必要。")
     print(f"[SmolVLA] obs_ready 待機中... (フラグ: {FLAG_OBS})")
     print(f"[SmolVLA] Isaac Sim 起動後、自動的に推論を開始します\n")
 
@@ -84,13 +104,15 @@ def main():
         print(f"[SmolVLA] ステップ {step_txt} 受信 (累計={step_count + 1}/{MAX_STEPS})")
 
         # 観測読み込み
+        # camera_stems の数だけカメラを渡す (training 時と同じ 2 カメラ)
+        # camera3 は訓練データに存在しないため渡さない (empty_cameras=0)
         raw_obs = {}
-        for i, key in enumerate(image_keys):
-            stem = CAMERA_STEMS[i % len(CAMERA_STEMS)]
+        for key, stem in zip(image_keys, CAMERA_STEMS):
             fpath = os.path.join(OBS_DIR, f"{stem}.npy")
             raw_obs[key] = load_npy_as_tensor(fpath)
 
         joint_state = np.load(os.path.join(OBS_DIR, "joint_state.npy"))
+        joint_state = joint_state[:6]  # SO-101 は 6DOF (Franka の 9DOF を切り捨て)
         raw_obs[OBS_STATE]    = torch.from_numpy(joint_state)
         raw_obs["task"]       = TASK
         raw_obs["robot_type"] = ""
@@ -118,9 +140,9 @@ def main():
         eef_pos, gripper_01 = forward_kinematics(raw_action)
 
         # EEF コマンドを書き出し: [x, y, z, gripper_01]
-        # SO-101 ベース相対位置 (m) — Isaac Sim 側で ROBOT_BASE_POS を加算して世界座標へ変換
+        # [x,y,z] は so101_fk でワークスペースマッピング済みの Franka ローカル座標 (m)
         eef_cmd = np.array([*eef_pos, gripper_01], dtype=np.float32)
-        print(f"[SmolVLA]   EEF(SO101): {np.round(eef_pos, 3)} m  gripper={gripper_01:.2f}")
+        print(f"[SmolVLA]   EEF(Franka local): {np.round(eef_pos, 3)} m  gripper={gripper_01:.2f}")
 
         np.save(os.path.join(ACTION_DIR, "eef_cmd.npy"), eef_cmd)
         with open(FLAG_ACT, "w") as f:

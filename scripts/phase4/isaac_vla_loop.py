@@ -3,15 +3,15 @@ Phase 4: SmolVLA × Franka EEF カルテシアン制御ループ
 
 IPC プロトコル (ファイルベース、smolvla_server.py と共通):
   Isaac Sim → write obs/*.npy → touch flags/obs_ready
-  SmolVLA   → SO-101 FK で EEF 位置計算 → write action/eef_cmd.npy → touch flags/action_ready
+  SmolVLA   → SO-101 FK + ワークスペースマッピング → write action/eef_cmd.npy → touch flags/action_ready
   Isaac Sim ← eef_cmd = [x, y, z, gripper_01] を読む
-            ← ROBOT_BASE_POS + [x,y,z] = 世界座標 EEF ターゲット
+            ← [x,y,z] は Franka ローカル座標 → target_world = ROBOT_BASE_POS + [x,y,z] に変換して Lula IK へ入力
             ← Lula IK → Franka 関節値
 
 座標系の考え方:
-  smolvla_server が出力する eef_cmd[0:3] は SO-101 ベース相対 EEF 位置。
-  Franka も同じテーブル上に置かれ、ベース座標 = ROBOT_BASE_POS と仮定。
-  よって target_world = ROBOT_BASE_POS + eef_cmd[0:3] とする。
+  so101_fk.forward_kinematics() が SO-101 FK 出力をワークスペースマッピングして
+  Franka ローカル座標 [m] に変換済み。
+  target_world = ROBOT_BASE_POS + eef_cmd[0:3]
 """
 import asyncio
 import os
@@ -44,18 +44,15 @@ HOME = np.array([0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785, 0.04, 0.04])
 # === EEF ワークスペース制限 (Franka 到達可能範囲、世界座標) ===
 WS_X = (0.15, 0.70)
 WS_Y = (-0.40, 0.40)
-WS_Z = (0.75, 1.15)
-
-# === EEF 移動制限 (1ステップで許容する最大移動量) ===
-MAX_EEF_STEP = 0.03  # 3cm / ステップ
+WS_Z = (0.80, 1.25)
 
 # === グリッパー ===
 GRIPPER_OPEN  = 0.04
 GRIPPER_CLOSE = 0.0
-GRIP_THRESH   = 0.5  # gripper_01 がこの値以上で Open、未満で Close
+GRIP_THRESH   = 0.15  # gripper_01 がこの値以上で Open、未満で Close (SO-101 gripper max≈33° → 0.33)
 
-SETTLE_FRAMES  = 20   # アクション適用後の安定化フレーム数
-LOOP_STEPS     = 100
+SETTLE_FRAMES  = 30   # アクション適用後の安定化フレーム数
+LOOP_STEPS     = 200
 ACTION_TIMEOUT = 60.0
 
 
@@ -85,8 +82,11 @@ def write_obs(annotators, franka, step_idx: int, eef_pos: np.ndarray):
         if rgba is not None and rgba.size > 0:
             rgb = rgba[:, :, :3].astype(np.uint8)
             np.save(os.path.join(OBS_DIR, f"{stem}.npy"), rgb)
+    # SmolVLA は SO-101 6DOF 関節値 (degrees) で訓練されている
+    # Franka 7+2 関節値 (radians) の最初の 6 軸を degrees に変換して近似
     joints = franka.get_joint_positions()
-    np.save(os.path.join(OBS_DIR, "joint_state.npy"), joints.astype(np.float32))
+    so101_approx = np.rad2deg(joints[:6]).astype(np.float32)
+    np.save(os.path.join(OBS_DIR, "joint_state.npy"), so101_approx)
     np.save(os.path.join(OBS_DIR, "eef_pos.npy"), eef_pos.astype(np.float32))
     with open(os.path.join(OBS_DIR, "step.txt"), "w") as f:
         f.write(str(step_idx))
@@ -135,33 +135,19 @@ def setup_cameras(stage):
 # ── EEF ターゲット → IK → 関節適用 ──────────────────────────────────────
 
 
-async def apply_eef_target(franka, art_ik, eef_cmd: np.ndarray,
-                            current_eef: np.ndarray, gripper_q: float) -> tuple:
+async def apply_eef_target(franka, art_ik, eef_cmd: np.ndarray, gripper_q: float) -> tuple:
     """
     smolvla_server が出力した EEF コマンドを Lula IK 経由で適用。
 
     eef_cmd = [x, y, z, gripper_01]:
-      [x, y, z] : SO-101 ベース相対 EEF 目標位置 (m)
+      [x, y, z] : Franka ローカル EEF 目標位置 (m) — so101_fk でワークスペースマッピング済み
       gripper_01 : 0.0 = 閉, 1.0 = 開
 
-    座標変換:
-      target_world = ROBOT_BASE_POS + eef_cmd[:3]
-      pos_local    = target_world - ROBOT_BASE_POS = eef_cmd[:3]
-
-    Returns: (新しい EEF 位置, 新しい gripper_q)
+    Returns: (target_world or None, 新しい gripper_q)
     """
     from isaacsim.core.utils.types import ArticulationAction
 
-    # SO-101 EEF 目標 → Franka ローカル座標 (ベース相対)
     target_local = eef_cmd[:3].astype(float)
-
-    # 1ステップ当たりの移動量を制限
-    current_local = current_eef - ROBOT_BASE_POS
-    delta = target_local - current_local
-    dist = np.linalg.norm(delta)
-    if dist > MAX_EEF_STEP:
-        target_local = current_local + delta * (MAX_EEF_STEP / dist)
-        carb.log_warn(f"[VLA]   EEF jump clipped: {dist:.3f}m → {MAX_EEF_STEP:.3f}m")
 
     # ワークスペース制限 (世界座標)
     target_world = ROBOT_BASE_POS + target_local
@@ -174,7 +160,7 @@ async def apply_eef_target(franka, art_ik, eef_cmd: np.ndarray,
     gripper_01 = float(eef_cmd[3]) if len(eef_cmd) > 3 else 0.5
     new_gripper = GRIPPER_OPEN if gripper_01 >= GRIP_THRESH else GRIPPER_CLOSE
 
-    # Lula IK
+    # Lula IK (ローカル座標を渡す — isaac_pick_place.py と同様)
     action_ik, ok = art_ik.compute_inverse_kinematics(
         target_position=target_local,
         target_orientation=GRIPPER_DOWN,
@@ -182,7 +168,7 @@ async def apply_eef_target(franka, art_ik, eef_cmd: np.ndarray,
 
     if not (ok and action_ik.joint_positions is not None):
         carb.log_warn(f"[VLA] IK 失敗 target_local={np.round(target_local, 3)}")
-        return current_eef, gripper_q
+        return None, gripper_q
 
     arm_q = np.array(action_ik.joint_positions[:7], dtype=float)
     controller = franka.get_articulation_controller()
@@ -321,9 +307,11 @@ async def main():
             )
 
             # EEF ターゲット → Lula IK → Franka 関節適用
-            eef_pos, gripper_q = await apply_eef_target(
-                franka, art_ik, eef_cmd, eef_pos, gripper_q
+            new_pos, gripper_q = await apply_eef_target(
+                franka, art_ik, eef_cmd, gripper_q
             )
+            if new_pos is not None:
+                eef_pos = new_pos
 
             # 物理安定化
             for _ in range(SETTLE_FRAMES):

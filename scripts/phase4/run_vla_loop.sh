@@ -21,7 +21,7 @@ xhost +local:docker 2>/dev/null || true
 mkdir -p "${WORKSPACE}/assets/phase4/obs"
 mkdir -p "${WORKSPACE}/assets/phase4/action"
 mkdir -p "${WORKSPACE}/assets/phase4/flags"
-chmod -R 777 "${WORKSPACE}/assets/phase4"
+chmod -R 777 "${WORKSPACE}/assets/phase4" 2>/dev/null || true
 
 docker run --rm -it \
   --gpus all \

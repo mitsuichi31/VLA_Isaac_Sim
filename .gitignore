@@ -1,0 +1,18 @@
+# モデルウェイト・訓練データ（大容量）
+assets/smolvla_*/
+assets/isaac_demos/
+assets/phase4/
+assets/phase3_capture/
+
+# Isaac Sim キャッシュ
+isaac_sim/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# 一時ファイル
+memo.txt
+scripts/phase4/run_trigger
