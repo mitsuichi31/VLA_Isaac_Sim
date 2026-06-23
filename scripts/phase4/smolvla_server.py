@@ -2,17 +2,28 @@
 Phase 4: SmolVLA 推論サーバー（ファイルベース IPC）
 
 Isaac Sim から obs_ready フラグを受け取り推論し、
-action/delta.npy を書き出して action_ready フラグを立てる。
+SO-101 順運動学で EEF 位置を計算して action/eef_cmd.npy に書き出す。
+
+IPC プロトコル:
+  obs/*.npy         → Isaac Sim が書き出す観測データ
+  flags/obs_ready   → Isaac Sim が立てる (SmolVLA が読んで消す)
+  action/eef_cmd.npy → [x, y, z, gripper_01] — SO-101 FK 結果 (m)
+  flags/action_ready → SmolVLA が立てる (Isaac Sim が読んで消す)
 
 実行: scripts/phase4/run_smolvla_server.sh
 """
 import os
 import time
+import sys
 import numpy as np
 import torch
 
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy, OBS_STATE
 from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_processors
+
+# so101_fk は同ディレクトリにあるため sys.path を追加
+sys.path.insert(0, os.path.dirname(__file__))
+from so101_fk import forward_kinematics
 
 BASE_DIR   = "/workspace/assets/phase4"
 OBS_DIR    = os.path.join(BASE_DIR, "obs")
@@ -23,7 +34,7 @@ FLAG_ACT   = os.path.join(BASE_DIR, "flags/action_ready")
 MODEL_ID       = "lerobot/smolvla_base"
 TASK           = "机の上の青いブロックを黄色いトレイに移動してください"
 POLL_INTERVAL  = 0.05   # フラグポーリング間隔 [s]
-MAX_STEPS      = 50     # isaac_loop.py と揃える
+MAX_STEPS      = 100    # isaac_vla_loop.py の LOOP_STEPS と合わせる
 CAMERA_STEMS   = ["cam_top", "cam_front", "cam_wrist"]
 
 
@@ -50,6 +61,14 @@ def main():
 
     print(f"[SmolVLA] 画像キー: {image_keys}")
     print(f"[SmolVLA] タスク: {TASK}")
+    print()
+    print("[SmolVLA] SO-101 FK パイプライン:")
+    print("  推論出力 (正規化済み 6 値)")
+    print("  → 逆正規化 (推定統計値使用) → 物理関節角 (deg)")
+    print("  → ikpy 順運動学 → EEF 位置 (m, SO-101 ベース相対)")
+    print("  → Isaac Sim が Lula IK で Franka 関節値へ変換")
+    print()
+    print("[SmolVLA] ※ dataset_stats は推定値。精度向上には実データの統計が必要。")
     print(f"[SmolVLA] obs_ready 待機中... (フラグ: {FLAG_OBS})")
     print(f"[SmolVLA] Isaac Sim 起動後、自動的に推論を開始します\n")
 
@@ -76,7 +95,7 @@ def main():
         raw_obs["task"]       = TASK
         raw_obs["robot_type"] = ""
 
-        # obs_ready フラグを消してから推論（Isaac Sim が obs を上書きするのを防ぐ）
+        # obs_ready フラグを消してから推論
         os.remove(FLAG_OBS)
 
         # 推論
@@ -92,11 +111,18 @@ def main():
         elapsed = time.time() - t0
         t_total_infer += elapsed
 
-        delta = action.cpu().numpy()[0]  # shape (6,)
-        print(f"[SmolVLA]   アクション: {np.round(delta, 4)}  ({elapsed * 1000:.0f}ms)")
+        raw_action = action.cpu().numpy()[0]  # shape (6,) — 正規化済み SO-101 関節値
+        print(f"[SmolVLA]   生出力:   {np.round(raw_action, 4)}  ({elapsed * 1000:.0f}ms)")
 
-        # アクション書き出し & フラグ
-        np.save(os.path.join(ACTION_DIR, "delta.npy"), delta)
+        # SO-101 順運動学: 正規化済み出力 → EEF 位置 + グリッパー開度
+        eef_pos, gripper_01 = forward_kinematics(raw_action)
+
+        # EEF コマンドを書き出し: [x, y, z, gripper_01]
+        # SO-101 ベース相対位置 (m) — Isaac Sim 側で ROBOT_BASE_POS を加算して世界座標へ変換
+        eef_cmd = np.array([*eef_pos, gripper_01], dtype=np.float32)
+        print(f"[SmolVLA]   EEF(SO101): {np.round(eef_pos, 3)} m  gripper={gripper_01:.2f}")
+
+        np.save(os.path.join(ACTION_DIR, "eef_cmd.npy"), eef_cmd)
         with open(FLAG_ACT, "w") as f:
             f.write("ready")
 

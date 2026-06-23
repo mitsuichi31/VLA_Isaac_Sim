@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir \
     opencv-python-headless \
     pyzmq \
     msgpack \
-    msgpack-numpy
+    msgpack-numpy \
+    ikpy
 
 WORKDIR /workspace
